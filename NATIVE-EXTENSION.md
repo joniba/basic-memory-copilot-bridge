@@ -22,7 +22,7 @@ npx github:joniba/basic-memory-copilot-bridge --update --no-statusline
 copilot --experimental
 ```
 
-Installation copies the five runtime files into
+Installation copies the seven runtime files into
 `%USERPROFILE%\.copilot\extensions\basic-memory-bridge` (or `COPILOT_HOME`).
 The npx installer refuses an enabled old plugin. It refreshes managed code only
 with explicit `--update`, preserving capture config and state files and backing
@@ -167,9 +167,14 @@ reconciles in-flight requests, and excludes checkpoint-turn growth from the
 next periodic watermark. At first cutover, an existing plugin opportunity time
 for the same session is imported to preserve cooldown; byte watermarks are
 never interpreted as tokens. A short-lived exclusive lock and atomic replacement
-protect each state file; a leftover lock fails open and requires owner-checked
-manual recovery rather than automatic age-based removal. The updater itself
-does not write these state files. Runtime token reconciliation can still rebase
+protect each state file. On Windows, the lock is OS-owned and disappears if its
+process is killed. An empty directory at the legacy `.lock` path excludes older
+exclusive-create file writers while the transaction runs. A restarted writer
+may reuse an empty fence only after acquiring that OS lock; regular legacy lock
+files, symlinks and non-empty paths are never reclaimed automatically. There is
+no age- or PID-based lock stealing. Other platforms retain the existing file
+lock and owner-checked manual recovery behavior. The updater itself does not
+write these state files. Runtime token reconciliation can still rebase
 watermarks after a lower native reading, including on reload with the same
 observed compaction; see the installation guide's preservation caveat.
 
@@ -188,6 +193,11 @@ decision codes. Failures also identify the initialization/event phase,
 operation (for example `metadata.snapshot` or `state.lock-acquire`),
 allowlisted filesystem/RPC error code, and error type. Unknown values become
 `unknown`/`UNKNOWN`; raw exception messages and stacks are never recorded.
+Windows state guards also emit local `state-lock` records for recovered empty
+fences, live contention, refused legacy/linked/non-empty paths and release
+failures. These records contain a session id, fixed decision/kind and allowlisted
+error code, never a filesystem path or state contents. Failed local diagnostics
+do not alter the transaction; a later record can include a bounded dropped count.
 The timeline warning includes the same safe operation/code/type, so a failed
 initialization is distinguishable from a running process that successfully
 recorded `startup` / `attached`. Initialization retries at the next root idle.
@@ -234,9 +244,10 @@ Short status-file sharing/lock conflicts are retried within a bounded window,
 without removing another writer's lock. Windows status publication uses a
 short-lived, exclusive named pipe as its lock. Windows releases it when the
 writer exits, preventing an abandoned marker from blocking future sessions.
-Legacy status lock files are ignored and left untouched. This changes only
-status-publication locking, not checkpoint-state, configuration or installer
-locks. Other platforms retain the existing file-lock behavior.
+Legacy status lock files are ignored and left untouched. State transactions use
+the same OS-lock mechanism in a separate namespace, with the compatibility fence
+described above; configuration and installer locks are unchanged. Other platforms
+retain the existing file-lock behavior.
 Sanitized operation/error-code diagnostics
 distinguish replacement, lock and cleanup failures. Heartbeats retain the latest
 requested display intent; failed clears let old activity expire instead of

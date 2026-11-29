@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { acquireStateLock } from './state-lock.mjs';
 
 export const defaults = Object.freeze({
   enabled: true,
@@ -27,7 +28,7 @@ const diagnosticOperations = new Set([
 ]);
 const diagnosticCodes = new Set([
   'EACCES', 'EPERM', 'EBUSY', 'EEXIST', 'ENOENT', 'ENOSPC', 'EIO', 'EMFILE', 'ENFILE',
-  'EROFS', 'ENOTDIR', 'EISDIR', 'EINVAL', 'EXDEV', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
+  'EROFS', 'ENOTDIR', 'ENOTEMPTY', 'EISDIR', 'EINVAL', 'EXDEV', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
   'ERR_IPC_CHANNEL_CLOSED', 'ERR_STREAM_DESTROYED', 'ERR_INVALID_ARG_TYPE',
   'RPC_TIMEOUT', 'CONFIG_INVALID', 'STATE_INVALID', 'USAGE_INVALID',
   'PROCESSING_STATE_INVALID', 'MESSAGE_ID_INVALID',
@@ -141,7 +142,7 @@ export class FileStateStore {
   async transaction(action) {
     await diagnosed('state.mkdir', () => mkdir(this.directory, { recursive: true }));
     const lockPath = `${this.path}.lock`;
-    const lock = await diagnosed('state.lock-acquire', () => open(lockPath, 'wx'));
+    const lock = await diagnosed('state.lock-acquire', () => acquireStateLock(lockPath, this.sessionId));
     let temporary;
     try {
       let state;
@@ -204,8 +205,13 @@ export class FileStateStore {
       try {
         if (temporary) await diagnosed('state.temp-cleanup', () => unlink(temporary));
       } finally {
-        await diagnosed('state.lock-close', () => lock.close());
-        await diagnosed('state.lock-release', () => unlink(lockPath));
+        if (lock.releaseFirst) {
+          try { await diagnosed('state.lock-release', () => lock.release()); }
+          finally { await diagnosed('state.lock-close', () => lock.close()); }
+        } else {
+          await diagnosed('state.lock-close', () => lock.close());
+          await diagnosed('state.lock-release', () => lock.release());
+        }
       }
     }
   }

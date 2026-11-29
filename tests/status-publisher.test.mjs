@@ -112,7 +112,7 @@ test('Windows publishers for differently cased paths share the same live kernel 
 });
 
 test('Windows releases the live publication lock on process exit even when publication cleanup never runs', {
-  skip: process.platform !== 'win32',
+  skip: process.platform !== 'win32', timeout: 15000,
 }, async () => {
   const module = new URL('../extension/status-publisher.mjs', import.meta.url).href;
   const child = spawn(process.execPath, ['--input-type=module', '-e', `
@@ -136,6 +136,21 @@ test('Windows releases the live publication lock on process exit even when publi
   const replacement = new StatusPublisher(directory, 'crashed-owner', 'provider', {
     report: error => diagnostics.push(publicationDiagnostic(error)),
   });
+  let observedContention;
+  let contentionFailure;
+  const contended = new Promise((resolve, reject) => {
+    observedContention = resolve;
+    contentionFailure = reject;
+  });
+  const acquire = replacement.acquireLock.bind(replacement);
+  replacement.acquireLock = async () => {
+    try { return await acquire(); }
+    catch (error) {
+      if (error.code === 'EADDRINUSE') observedContention();
+      else contentionFailure(error);
+      throw error;
+    }
+  };
   try {
     await new Promise((resolve, reject) => {
       let stdout = '';
@@ -149,7 +164,9 @@ test('Windows releases the live publication lock on process exit even when publi
     assert.equal(JSON.parse(await readFile(replacement.path, 'utf8')).contribution.label, 'Previous complete record');
     await assert.rejects(stat(`${replacement.path}.lock`), { code: 'ENOENT' });
     const publish = replacement.publish(activity('Replacement owner'));
-    await delay(75);
+    publish.then(() => contentionFailure(new Error('Replacement published before the live owner released its lock.')),
+      contentionFailure);
+    await contended;
     child.stdin.end('exit without cleanup');
     await exited;
     await publish;

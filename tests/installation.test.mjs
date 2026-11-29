@@ -9,7 +9,7 @@ import { options, patchSettings, planInstallation, applyInstallation, statusComm
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 await mkdir(join(root, '.test-artifacts'), { recursive: true });
 const run = await mkdtemp(join(root, '.test-artifacts', 'installation-'));
-const extensionNames = ['config.json', 'status-publisher.mjs', 'bridge.mjs', 'commands.mjs', 'extension.mjs'];
+const extensionNames = ['config.json', 'file-lock.mjs', 'state-lock.mjs', 'status-publisher.mjs', 'bridge.mjs', 'commands.mjs', 'extension.mjs'];
 const compositorNames = ['config.json', 'contributions.mjs', 'statusline.mjs'];
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const selection = (home, more = {}) => ({ home, extension: true, statusline: true, update: false, ...more });
@@ -64,7 +64,7 @@ test('CLI defaults to both components and explicit absolute destination, honorin
 test('fresh installation copies complete persistent runtime and wires an independent compositor', async () => {
   const target = await home();
   const result = await install(target);
-  assert.equal(result.filesChanged, 9);
+  assert.equal(result.filesChanged, 11);
   assert.equal(result.backup, undefined);
   assert.deepEqual((await readdir(extension(target))).sort(), [...extensionNames].sort());
   assert.deepEqual((await readdir(compositor(target))).sort(), [...compositorNames].sort());

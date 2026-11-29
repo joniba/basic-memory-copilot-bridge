@@ -76,7 +76,7 @@ async function exercise(mode, expected) {
   const directory = await mkdtemp(join(run, 'case-'));
   const home = join(directory, 'home');
   await mkdir(home);
-  for (const name of ['bridge.mjs', 'commands.mjs', 'status-publisher.mjs', 'config.json']) {
+  for (const name of ['bridge.mjs', 'commands.mjs', 'status-publisher.mjs', 'file-lock.mjs', 'state-lock.mjs', 'config.json']) {
     await copyFile(join(root, 'extension', name), join(directory, name));
   }
   await copyFile(entrySource, join(directory, 'extension.mjs'));
@@ -108,7 +108,8 @@ async function exercise(mode, expected) {
     child.once('exit', resolve);
   });
   const observed = new Promise((resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`startup-marker-missing:${mode}`)), 8000);
+    timer = setTimeout(() => reject(new Error(`startup-marker-missing:${mode}`)),
+      mode === 'snapshot-held' ? 15000 : 8000);
     child.stderr.on('data', chunk => {
       stderr += chunk.toString();
       if (stderr.includes(expected)) resolve();

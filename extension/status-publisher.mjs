@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { basename, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { acquireWindowsLock } from './file-lock.mjs';
 
 const validName = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 const operations = new Set(['mkdir', 'lock-acquire', 'read-owner', 'write-temp', 'replace',
@@ -121,27 +121,8 @@ export class StatusPublisher {
 
   async acquireLock() {
     if (process.platform !== 'win32') return open(`${this.path}.lock`, 'wx');
-    const key = createHash('sha256').update(join(await realpath(this.directory), basename(this.path)).toLowerCase()).digest('hex');
-    const pipe = `\\\\.\\pipe\\copilot-status-lock-${key}`;
-    const server = createServer(socket => socket.destroy());
-    return new Promise((resolve, reject) => {
-      const failed = error => {
-        server.removeListener('listening', ready);
-        reject(error);
-      };
-      const ready = () => {
-        server.removeListener('error', failed);
-        server.on('error', error => this.report({ operation: 'lock-acquire', code: error.code }));
-        server.unref();
-        resolve({
-          close: () => new Promise((done, failedClose) =>
-            server.close(error => error ? failedClose(error) : done())),
-        });
-      };
-      server.once('error', failed);
-      server.once('listening', ready);
-      server.listen(pipe);
-    });
+    return acquireWindowsLock(this.path, 'copilot-status-lock',
+      error => this.report({ operation: 'lock-acquire', code: error.code }));
   }
 
   async write(contribution) {

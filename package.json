@@ -12,6 +12,8 @@
     "extension/bridge.mjs",
     "extension/commands.mjs",
     "extension/status-publisher.mjs",
+    "extension/file-lock.mjs",
+    "extension/state-lock.mjs",
     "extension/config.json",
     "statusline/statusline.mjs",
     "statusline/contributions.mjs",
