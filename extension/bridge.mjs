@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createDiagnostics } from './diagnostics.mjs';
+import { acquireStateLock } from './state-lock.mjs';
 
 export const defaults = Object.freeze({
   enabled: true,
@@ -31,7 +32,7 @@ const diagnosticOperations = new Set([
 ]);
 const diagnosticCodes = new Set([
   'EACCES', 'EPERM', 'EBUSY', 'EEXIST', 'ENOENT', 'ENOSPC', 'EIO', 'EMFILE', 'ENFILE',
-  'EROFS', 'ENOTDIR', 'EISDIR', 'EINVAL', 'EXDEV', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
+  'EROFS', 'ENOTDIR', 'ENOTEMPTY', 'EISDIR', 'EINVAL', 'EXDEV', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
   'ERR_IPC_CHANNEL_CLOSED', 'ERR_STREAM_DESTROYED', 'ERR_INVALID_ARG_TYPE', 'ERR_LOG_CHANGED',
   'EADDRINUSE', 'INVALID', 'LIMIT',
   'RPC_TIMEOUT', 'CONFIG_INVALID', 'STATE_INVALID', 'USAGE_INVALID',
@@ -151,7 +152,7 @@ export class FileStateStore {
   async transaction(action) {
     await this.diagnose('state.mkdir', () => mkdir(this.directory, { recursive: true }));
     const lockPath = `${this.path}.lock`;
-    const lock = await this.diagnose('state.lock-acquire', () => open(lockPath, 'wx'));
+    const lock = await this.diagnose('state.lock-acquire', () => acquireStateLock(lockPath, this.sessionId));
     let temporary;
     try {
       let state;
@@ -214,8 +215,13 @@ export class FileStateStore {
       try {
         if (temporary) await this.diagnose('state.temp-cleanup', () => unlink(temporary));
       } finally {
-        await this.diagnose('state.lock-close', () => lock.close());
-        await this.diagnose('state.lock-release', () => unlink(lockPath));
+        if (lock.releaseFirst) {
+          try { await this.diagnose('state.lock-release', () => lock.release()); }
+          finally { await this.diagnose('state.lock-close', () => lock.close()); }
+        } else {
+          await this.diagnose('state.lock-close', () => lock.close());
+          await this.diagnose('state.lock-release', () => lock.release());
+        }
       }
     }
   }

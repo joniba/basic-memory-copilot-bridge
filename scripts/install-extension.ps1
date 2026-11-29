@@ -23,7 +23,7 @@ try {
 } finally {
     Pop-Location
 }
-$files = @('extension.mjs', 'bridge.mjs', 'commands.mjs', 'status-publisher.mjs', 'diagnostics.mjs', 'config.json') |
+$files = @('extension.mjs', 'bridge.mjs', 'commands.mjs', 'status-publisher.mjs', 'diagnostics.mjs', 'file-lock.mjs', 'state-lock.mjs', 'config.json') |
     ForEach-Object { @{ source = Join-Path $source $_; target = Join-Path $destination $_ } }
 $files += $dependency.files | ForEach-Object {
     @{ source = Join-Path $dependency.root $_; target = Join-Path (Join-Path $destination 'lib') $_ }
