@@ -203,7 +203,8 @@ it does not identify which external process held an incompatible file handle.
 ## Tests
 
 The pressure-escalation candidate keeps the same generic contribution protocol.
-After a normally finished 65% request, the additional 75% idle-only target appears
+After a normally finished pressure request, the additional idle-only target at
+93.75% of the reported compaction threshold appears
 in the usual token/time forecast. Accepted steered/emergency requests show
 `queued`, then `delivered` after the matched native receipt rather than implying
 that the agent's resumed work is exclusively capture processing. This is not

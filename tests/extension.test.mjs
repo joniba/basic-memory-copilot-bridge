@@ -18,6 +18,7 @@ const artifacts = join(root, '.test-artifacts');
 await mkdir(artifacts, { recursive: true });
 const run = await mkdtemp(join(artifacts, 'extension-unit-'));
 const start = Date.parse('2026-10-08T10:00:00Z');
+const contextInfo = (totalTokens, limit) => ({ totalTokens, limit, compactionThreshold: limit * 0.8 });
 
 async function fixture(overrides = {}, id = 'test-session', beforeStart = async () => {}) {
   const directory = await mkdtemp(join(run, 'case-'));
@@ -30,7 +31,7 @@ async function fixture(overrides = {}, id = 'test-session', beforeStart = async 
   const aborts = [];
   let config = validateConfig(overrides);
   let now = start;
-  let info = { totalTokens: 1000, limit: 200000 };
+  let info = contextInfo(1000, 100000);
   let active = false;
   let processing = true;
   let pending = [];
@@ -63,9 +64,9 @@ async function fixture(overrides = {}, id = 'test-session', beforeStart = async 
   const f = {
     directory, store, session, sent, logs, warnings, removed, statuses, aborts,
     state: async () => JSON.parse(await readFile(store.path, 'utf8')),
-    info: value => { info = value; },
+    info: value => { info = value && { ...contextInfo(value.totalTokens, value.limit), ...value }; },
     usage: async (tokens, limit = 100000) => {
-      info = { totalTokens: tokens, limit };
+      info = contextInfo(tokens, limit);
       return bridge.on({ type: 'session.usage_info', data: { currentTokens: tokens, tokenLimit: limit } });
     },
     time: value => { now = value; },
@@ -464,14 +465,14 @@ test('escalation uses raw exact boundaries and is independent of capture cooldow
     baselineTokens: 74999, lastContextTokens: 69999, tokenLimit: 100000,
     lastOpportunityAt: start, pressurePending: false,
   });
-  assert.equal(pressureEscalation(state, defaults), null);
+  assert.equal(pressureEscalation(state, defaults, 80000), null);
   state.lastContextTokens = 70000;
-  assert.equal(pressureEscalation(state, defaults), 'pressure-steering');
+  assert.equal(pressureEscalation(state, defaults, 80000), 'pressure-steering');
   state.pressureSteeringAttemptEpoch = 0;
   state.lastContextTokens = 74999;
-  assert.equal(pressureEscalation(state, defaults), null);
+  assert.equal(pressureEscalation(state, defaults, 80000), null);
   state.lastContextTokens = 75000;
-  assert.equal(pressureEscalation(state, defaults), 'emergency');
+  assert.equal(pressureEscalation(state, defaults, 80000), 'emergency');
 });
 
 test('an emergency uses one queue snapshot and leaves unrelated pending work and the earlier steering request untouched', async () => {
@@ -588,7 +589,7 @@ test('review regression: interruption observed during startup prevents escalatio
       f.processing(false);
       let release;
       f.session.rpc.metadata.snapshot = () => new Promise(resolve => { release = resolve; });
-      f.session.rpc.metadata.contextInfo = async () => ({ contextInfo: { totalTokens: 75000, limit: 100000 } });
+      f.session.rpc.metadata.contextInfo = async () => ({ contextInfo: contextInfo(75000, 100000) });
       const bridge = new CaptureBridge({
         session: f.session, store: f.store, config: async () => defaults,
         log: async row => f.logs.push(row), clock: () => start,
@@ -868,18 +869,141 @@ test('active checkpoint retains the previous settled history until the new turn 
   assert.equal((await f.state()).lastCheckpointTokens, 132000);
 });
 
-test('forecast uses native compaction threshold and invalidates cached boundaries when the context tier changes', async () => {
+test('live input budget does not replace the reported compaction boundary', async () => {
   const f = await fixture({ periodicMinimumNewTokens: 150000 });
   f.info({ totalTokens: 51000, limit: 200000, compactionThreshold: 120000 });
   await f.idle();
   assert.equal(f.statuses.at(-1).tokenCeiling, 120000);
-  await f.event('session.usage_info', { currentTokens: 52000, tokenLimit: 200000 });
+  await f.event('session.usage_info', { currentTokens: 52000, tokenLimit: 150000 });
   assert.equal(f.statuses.at(-1).tokenCeiling, 120000);
-  await f.event('session.usage_info', { currentTokens: 52000, tokenLimit: 500000 });
-  assert.equal(f.statuses.at(-1).tokenCeiling, 500000);
-  f.info({ totalTokens: 52000, limit: 500000, compactionThreshold: 300000 });
+  f.session.rpc.metadata.contextInfo = async () => { throw new Error('test read failure'); };
   await f.idle();
-  assert.equal(f.statuses.at(-1).tokenCeiling, 300000);
+  await f.event('session.usage_info', { currentTokens: 52000, tokenLimit: 150000 });
+  assert.equal(f.statuses.at(-1).tokenCeiling, 120000);
+});
+
+test('idle, steer and emergency use the same reported compaction threshold, not the live or display limit', async t => {
+  const options = { periodicMinimumNewTokens: 2000000 };
+  await t.test('idle-only paths and forecast', async () => {
+    const f = await fixture(options);
+    f.info({ totalTokens: 590000, limit: 1050000, compactionThreshold: 737600 });
+    await f.idle();
+    assert.equal(f.statuses.at(-1).targets[1].tokens, 599300);
+    f.info({ totalTokens: 599299, limit: 1050000, compactionThreshold: 737600 });
+    await f.idle();
+    assert.equal(f.sent.length, 0);
+    f.info({ totalTokens: 599300, limit: 1050000, compactionThreshold: 737600 });
+    await f.idle();
+    assert.equal((await f.state()).captureInFlight.kind, 'pressure');
+    await f.event('user.message', { messageId: 'message-1' });
+    await f.idle();
+    f.time(start + 300000);
+    assert.ok(f.statuses.at(-1).targets.some(target => target.tokens === 691500));
+    f.info({ totalTokens: 691500, limit: 1050000, compactionThreshold: 737600 });
+    await f.idle();
+    assert.equal((await f.state()).captureInFlight.kind, 'pressure-extra');
+    assert.equal(f.aborts.length, 0);
+  });
+  await t.test('busy path', async () => {
+    const f = await fixture(options);
+    f.info({ totalTokens: 590000, limit: 1050000, compactionThreshold: 737600 });
+    await f.idle();
+    for (const [tokens, offers, aborts] of [[645399, 0, 0], [645400, 1, 0], [691499, 1, 0], [691500, 2, 1]]) {
+      await f.event('session.usage_info', { currentTokens: tokens, tokenLimit: 1000000 });
+      assert.equal(f.sent.length, offers);
+      assert.equal(f.aborts.length, aborts);
+    }
+    assert.equal(f.logs.find(row => row.gateDecision === 'offered:pressure-steering').compactionThreshold, 737600);
+  });
+});
+
+test('model changes refresh in the background without overlapping context reads or using an obsolete reply', async () => {
+  const f = await fixture({ periodicMinimumNewTokens: 2000000 });
+  let releaseFirst;
+  let releaseLatest;
+  let startedLatest;
+  let reads = 0;
+  const nextRead = new Promise(resolve => { startedLatest = resolve; });
+  f.session.rpc.metadata.contextInfo = () => {
+    reads++;
+    return new Promise(resolve => {
+      if (reads === 1) releaseFirst = resolve;
+      else {
+        releaseLatest = resolve;
+        startedLatest();
+      }
+    });
+  };
+  const change = (newModel, contextTier = 'default', extra) =>
+    f.event('session.model_change', { newModel, providerId: 'synthetic', contextTier }, extra);
+  await change('synthetic-a', 'default', { agentId: 'child' });
+  assert.equal(reads, 0);
+  await change('synthetic-a');
+  await change('synthetic-a');
+  await change('synthetic-a', 'long_context');
+  await f.event('session.usage_info', { currentTokens: 76000, tokenLimit: 100000 });
+  assert.equal(reads, 1);
+  assert.equal(f.sent.length, 0);
+  releaseFirst({ contextInfo: contextInfo(76000, 100000) });
+  await nextRead;
+  await f.event('session.usage_info', { currentTokens: 80000, tokenLimit: 100000 });
+  assert.equal(f.sent.length, 0, 'An obsolete threshold must not permit emergency interruption.');
+  releaseLatest({ contextInfo: contextInfo(76000, 200000) });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.event('session.usage_info', { currentTokens: 100000, tokenLimit: 100000 });
+  assert.equal(f.statuses.at(-1).tokenCeiling, 160000);
+  assert.equal(f.sent.length, 0);
+  await f.event('session.usage_info', { currentTokens: 140000, tokenLimit: 100000 });
+  assert.equal(f.sent[0].mode, 'immediate');
+  assert.equal(f.aborts.length, 0);
+  assert.equal(reads, 2);
+});
+
+test('a timed-out background read keeps its slot until settlement and cannot publish a late threshold', async t => {
+  const f = await fixture({ periodicMinimumNewTokens: 2000000 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release;
+  let reads = 0;
+  f.session.rpc.metadata.contextInfo = () => {
+    reads++;
+    if (reads === 1) return new Promise(resolve => { release = resolve; });
+    return Promise.resolve({ contextInfo: contextInfo(60000, 200000) });
+  };
+  await f.event('session.model_change', { newModel: 'synthetic-b' });
+  t.mock.timers.tick(5000);
+  await f.idle();
+  await f.usage(76000);
+  assert.equal(reads, 1);
+  assert.equal(f.sent.length, 0);
+  assert.ok(f.logs.some(row => row.gateDecision === 'pressure-threshold-refresh-error' && row.code === 'RPC_TIMEOUT'));
+  release({ contextInfo: contextInfo(76000, 100000) });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.usage(76000);
+  assert.equal(f.sent.length, 0);
+  assert.equal(reads, 1, 'Settlement alone is not a retry.');
+  await f.idle();
+  assert.equal(reads, 2);
+  assert.equal(f.statuses.at(-1).tokenCeiling, 160000);
+});
+
+test('model change during an emergency queue check cancels the unsent pressure action', async () => {
+  const f = await fixture();
+  let release;
+  let checking;
+  const queueCheck = new Promise(resolve => { checking = resolve; });
+  f.session.rpc.queue.pendingItems = () => new Promise(resolve => {
+    release = resolve;
+    checking();
+  });
+  const trigger = f.usage(75000);
+  await queueCheck;
+  f.info({ totalTokens: 75000, limit: 200000 });
+  const changed = f.event('session.model_change', { newModel: 'synthetic-new-window' });
+  release({ items: [], steeringMessages: [] });
+  await Promise.all([trigger, changed]);
+  assert.equal(f.aborts.length, 0);
+  assert.equal(f.sent.length, 0);
+  assert.equal((await f.state()).pressureEmergencyAttemptEpoch, null);
 });
 
 test('last checkpoint history survives context rebasing, compaction, and reload', async () => {

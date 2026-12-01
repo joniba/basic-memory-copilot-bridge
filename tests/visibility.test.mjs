@@ -13,7 +13,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 await mkdir(join(root, '.test-artifacts'), { recursive: true });
 const run = await mkdtemp(join(root, '.test-artifacts', 'visibility-'));
 const now = Date.parse('2026-10-10T00:00:00Z');
-const usage = tokens => ({ currentTokens: tokens, tokenLimit: 1000000 });
+const usage = tokens => ({ currentTokens: tokens, tokenLimit: 1000000, compactionThreshold: 800000 });
 const status = tokens => ({ session_id: 'test-session', context_window: {
   current_context_tokens: tokens, displayed_context_limit: 1000000,
 } });
@@ -250,7 +250,7 @@ test('an overdue target after resume retains the historical checkpoint and does 
 test('native context limit bounds forecasts when the optional compaction threshold is unavailable', () => {
   const state = stateAt(950000, 960000);
   state.pressureOpportunityEpoch = state.compactionEpoch;
-  const hint = statusContribution(state, usage(960000), defaults);
+  const hint = statusContribution(state, { ...usage(960000), compactionThreshold: undefined }, defaults);
   assert.equal(hint.tokenCeiling, 1000000);
   assert.equal(contributionLabel(hint, 960000, now).text, 'last checkpoint: none, next checkpoint: compaction expected first');
 });

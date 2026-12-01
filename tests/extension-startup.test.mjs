@@ -73,7 +73,7 @@ export async function joinSession(options) {
       },
       contextInfo: async () => {
         if (mode === 'initialize-error') throw failure();
-        return { contextInfo: { totalTokens: 1000, limit: 200000 } };
+        return { contextInfo: { totalTokens: 1000, limit: 200000, compactionThreshold: 160000 } };
       },
     } },
   };

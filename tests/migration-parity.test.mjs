@@ -20,7 +20,8 @@ const semanticEvents = new Set([
 
 async function fixture(module, { snapshotError } = {}) {
   let state = module.freshState('parity-session');
-  let info = { totalTokens: 1000, limit: 200000 };
+  const context = totalTokens => ({ totalTokens, limit: 200000, compactionThreshold: 160000 });
+  let info = context(1000);
   let now = start;
   let eventId = 0;
   const sent = [];
@@ -97,10 +98,10 @@ async function fixture(module, { snapshotError } = {}) {
     event,
     idle: (aborted = false) => event('session.idle', { aborted }),
     receipt: () => event('user.message', { messageId: `message-${sent.length}` }),
-    info: tokens => { info = { totalTokens: tokens, limit: 200000 }; },
+    info: tokens => { info = context(tokens); },
     advance: milliseconds => { now += milliseconds; },
     usage: async tokens => {
-      info = { totalTokens: tokens, limit: 200000 };
+      info = context(tokens);
       await event('session.usage_info', { currentTokens: tokens, tokenLimit: 200000 });
     },
     result: () => ({

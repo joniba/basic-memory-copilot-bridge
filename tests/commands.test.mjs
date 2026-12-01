@@ -43,7 +43,7 @@ async function fixture(config = defaults, stateChanges = {}, sharedPath) {
     log: async () => {}, status: async value => statuses.push(value), clock: () => now,
   });
   bridge.lastState = structuredClone(state);
-  bridge.usage = { currentTokens: state.lastContextTokens, tokenLimit: state.tokenLimit };
+  bridge.usage = { currentTokens: state.lastContextTokens, tokenLimit: state.tokenLimit, compactionThreshold: 800000 };
   bridge.ready = true;
   const command = bridgeCommand(path, () => bridge);
   return {
@@ -192,7 +192,7 @@ test('accepted checkpoint and pressure eligibility are unaffected by interval ch
   assert.equal(f.statuses.at(-1).label, 'queued');
   assert.deepEqual(await files.readFile(f.store.path), before);
   const pressureState = { ...f.state, captureInFlight: null, pressurePending: true };
-  assert.equal(eligibility(pressureState, await f.bridge.readConfig(), now), 'pressure');
+  assert.equal(eligibility(pressureState, await f.bridge.readConfig(), now, 800000), 'pressure');
 });
 
 test('invalid command only warns, inspection reports current saved value, and reload reads it', async () => {
@@ -316,8 +316,8 @@ test('menu settings and help expose current details while preserving inline oper
     f.select(selected);
     await f.invoke('');
     assert.match(f.logs.at(-1).message, /Supported operations:/);
-    assert.match(f.logs.at(-1).message, /Normal pressure: 65%; minimum time: 5m/);
-    assert.match(f.logs.at(-1).message, /70% steering.*75% interruption/);
+    assert.match(f.logs.at(-1).message, /Normal pressure: 81\.25% of compaction threshold; minimum time: 5m/);
+    assert.match(f.logs.at(-1).message, /87\.5% steering.*93\.75% interruption/);
     assert.match(f.logs.at(-1).message, /minimum time: 60m/);
     assert.deepEqual(await files.readFile(f.path), before);
   }

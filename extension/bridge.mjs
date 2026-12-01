@@ -17,6 +17,12 @@ export const defaults = Object.freeze({
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const optionalCount = value => value === null || count(value);
+const positiveCount = value => count(value) && value > 0;
+const pressureTokens = (threshold, fraction) => positiveCount(threshold) ? Math.ceil(threshold * fraction) : Infinity;
+export const idlePressureFraction = config => config.contextPressureThreshold / 0.8;
+const steeringFraction = 0.875;
+const emergencyFraction = 0.9375;
+const pressureOffer = kind => ['pressure', 'pressure-extra', 'pressure-steering', 'emergency'].includes(kind);
 const sessionIdValid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 const failureOperations = new WeakMap();
 const diagnosticOperations = new Set([
@@ -274,11 +280,11 @@ export function applyUsage(state, usage, config) {
   state.lastContextTokens = tokens;
   state.tokenLimit = usage.tokenLimit;
   if (usage.messagesLength !== undefined) state.lastSeenMessagesLength = usage.messagesLength;
-  state.pressurePending = !state.compacting && tokens / usage.tokenLimit >= config.contextPressureThreshold
+  state.pressurePending = !state.compacting && tokens >= pressureTokens(usage.compactionThreshold, idlePressureFraction(config))
     && (state.compactionEpoch === 0 || tokens > state.baselineTokens);
 }
 
-export function eligibility(state, config, now) {
+export function eligibility(state, config, now, compactionThreshold) {
   if (!config.enabled) return 'disabled';
   if (state.captureInFlight) return 'in-flight';
   if (state.compacting) return 'compacting';
@@ -289,9 +295,9 @@ export function eligibility(state, config, now) {
     && !state.pressureEscalationPaused
     && state.pressureSteeringDeliveredEpoch !== state.compactionEpoch
     && state.pressureExtraOpportunityEpoch !== state.compactionEpoch
-    && state.lastContextTokens / state.tokenLimit >= 0.75
+    && state.lastContextTokens >= pressureTokens(compactionThreshold, emergencyFraction)
     && elapsed >= config.pressureMinimumMinutesBetweenOpportunities * 60000) return 'pressure-extra';
-  if (state.pressurePending && state.pressureOpportunityEpoch !== state.compactionEpoch
+  if (positiveCount(compactionThreshold) && state.pressurePending && state.pressureOpportunityEpoch !== state.compactionEpoch
     && state.pressureSteeringAttemptEpoch !== state.compactionEpoch
     && state.pressureEmergencyAttemptEpoch !== state.compactionEpoch
     && elapsed >= config.pressureMinimumMinutesBetweenOpportunities * 60000) return 'pressure';
@@ -301,15 +307,16 @@ export function eligibility(state, config, now) {
   return 'below-gate';
 }
 
-export function pressureEscalation(state, config) {
+export function pressureEscalation(state, config, compactionThreshold) {
   if (!config.enabled || state.compacting || state.pressureEscalationPaused || state.pendingRecoveryEpoch !== null
     || !count(state.lastContextTokens) || !count(state.tokenLimit) || state.tokenLimit === 0
     || state.pressureCompletedEpoch === state.compactionEpoch
     || state.pressureSteeringDeliveredEpoch === state.compactionEpoch
     || state.captureInFlight?.started || state.captureInFlight?.kind === 'recovery') return null;
-  const ratio = state.lastContextTokens / state.tokenLimit;
-  if (ratio >= 0.75 && state.pressureEmergencyAttemptEpoch !== state.compactionEpoch) return 'emergency';
-  if (ratio >= 0.70 && state.pressureSteeringAttemptEpoch !== state.compactionEpoch
+  if (state.lastContextTokens >= pressureTokens(compactionThreshold, emergencyFraction)
+    && state.pressureEmergencyAttemptEpoch !== state.compactionEpoch) return 'emergency';
+  if (state.lastContextTokens >= pressureTokens(compactionThreshold, steeringFraction)
+    && state.pressureSteeringAttemptEpoch !== state.compactionEpoch
     && state.pressureEmergencyAttemptEpoch !== state.compactionEpoch) return 'pressure-steering';
   return null;
 }
@@ -353,7 +360,7 @@ export function statusContribution(state, usage, config) {
   if (state.pressureOpportunityEpoch !== state.compactionEpoch
     && state.pressureSteeringAttemptEpoch !== state.compactionEpoch
     && state.pressureEmergencyAttemptEpoch !== state.compactionEpoch) {
-    const pressure = Math.max(Math.ceil(usage.tokenLimit * config.contextPressureThreshold),
+    const pressure = Math.max(pressureTokens(usage.compactionThreshold, idlePressureFraction(config)),
       snapshot.baselineTokens + (state.compactionEpoch > 0 ? 1 : 0));
     if (count(pressure)) targets.push({
       tokens: pressure,
@@ -361,12 +368,12 @@ export function statusContribution(state, usage, config) {
         : state.lastOpportunityAt + config.pressureMinimumMinutesBetweenOpportunities * 60000),
     });
   }
-  if (state.pressureCompletedEpoch === state.compactionEpoch
+  if (positiveCount(usage.compactionThreshold) && state.pressureCompletedEpoch === state.compactionEpoch
     && !state.pressureEscalationPaused
     && state.pressureSteeringAttemptEpoch !== state.compactionEpoch
     && state.pressureExtraOpportunityEpoch !== state.compactionEpoch) {
     targets.push({
-      tokens: Math.ceil(usage.tokenLimit * 0.75),
+      tokens: pressureTokens(usage.compactionThreshold, emergencyFraction),
       notBefore: Math.max(delay, state.lastOpportunityAt === null ? 0
         : state.lastOpportunityAt + config.pressureMinimumMinutesBetweenOpportunities * 60000),
     });
@@ -374,8 +381,7 @@ export function statusContribution(state, usage, config) {
   if (!targets.length) return null;
   return {
     kind: 'hint', priority: 10, color: 'white', targets,
-    tokenCeiling: count(usage.compactionThreshold) && usage.compactionThreshold > 0
-      ? usage.compactionThreshold : usage.tokenLimit,
+    tokenCeiling: positiveCount(usage.compactionThreshold) ? usage.compactionThreshold : usage.tokenLimit,
     labels: {
       tokens: `${prefix}{tokens}`,
       time: `${prefix}in {minutes}m`,
@@ -457,6 +463,8 @@ export function createLogger(directory, sessionId, clock = Date.now, options = {
       timestamp: new Date(clock()).toISOString(), sessionId, event: record.event,
       gateDecision: record.gateDecision,
       ...(Number.isFinite(record.contextRatio) ? { contextRatio: record.contextRatio } : {}),
+      ...(positiveCount(record.compactionThreshold) ? { compactionThreshold: record.compactionThreshold } : {}),
+      ...(Number.isFinite(record.compactionRatio) ? { compactionRatio: record.compactionRatio } : {}),
       ...(record.phase === 'initialization' || record.phase === 'event' ? { phase: record.phase } : {}),
       ...(record.trackingMode === 'events-only' ? { trackingMode: record.trackingMode } : {}),
       ...(count(record.compactionEpoch) ? { compactionEpoch: record.compactionEpoch } : {}),
@@ -496,6 +504,12 @@ export class CaptureBridge {
     this.clock = clock;
     this.queue = Promise.resolve();
     this.usage = null;
+    this.modelContext = null;
+    this.modelGeneration = 0;
+    this.compactionThreshold = undefined;
+    this.activeContextRead = null;
+    this.latestContextRead = null;
+    this.modelRefreshPending = false;
     this.lastMessagesLength = undefined;
     this.lastRequest = null;
     this.context = {};
@@ -526,6 +540,10 @@ export class CaptureBridge {
     return this.log({
       event, gateDecision,
       ...(this.usage ? { contextRatio: this.usage.currentTokens / this.usage.tokenLimit } : {}),
+      ...(this.compactionThreshold === undefined ? {} : {
+        compactionThreshold: this.compactionThreshold,
+        ...(this.usage && { compactionRatio: this.usage.currentTokens / this.compactionThreshold }),
+      }),
       ...diagnostic,
     });
   }
@@ -612,10 +630,10 @@ export class CaptureBridge {
         message: 'Startup context unavailable; cwd omitted; initialization continuing.',
       }));
     }
-    await this.refreshUsage();
+    await this.refreshUsage(config);
     await this.transaction(async (state, recovered) => {
       state.compacting = false;
-      if (this.usage) applyUsage(state, this.usage, await this.readConfig());
+      if (this.usage) applyUsage(state, this.usage, config);
       if (recovered) await this.report('startup', 'state-recovered');
       if (state.captureInFlight) {
         const pending = await this.pendingFlight(state.captureInFlight);
@@ -628,6 +646,7 @@ export class CaptureBridge {
     });
     this.pressurePaused = this.pressurePaused || this.lastState.pressureEscalationPaused;
     this.ready = true;
+    this.refreshModelContext();
     await this.report('startup', 'attached', config, {
       trackingMode: 'events-only', compactionEpoch: this.lastState.compactionEpoch,
       recoveryPending: this.lastState.pendingRecoveryEpoch !== null,
@@ -636,6 +655,8 @@ export class CaptureBridge {
 
   on(event) {
     if (event.agentId || this.stopped) return;
+    if (event.type === 'session.model_change') return this.onModelChange(event.data);
+    const generation = this.modelGeneration;
     if (event.type === 'user.message') {
       if (event.data.source === 'system' && /^Basic Memory (checkpoint|recovery): /.test(event.data.content ?? '')) {
         this.lastReceipt = {
@@ -654,10 +675,30 @@ export class CaptureBridge {
       this.failedRequestId = this.lastState.captureInFlight.id;
     }
     return this.enqueue(async () => {
-      await this.handle(event);
+      await this.handle(event, generation);
       if (event.type === 'session.compaction_complete' && event.data.success === true) {
         await this.checkRecoveryIdle();
       }
+    });
+  }
+
+  onModelChange({ newModel, providerId, previousProviderId, contextTier }) {
+    const previous = this.modelContext;
+    const provider = providerId ?? (previousProviderId === undefined && previous?.model === newModel
+      ? previous?.provider : undefined);
+    const tier = contextTier === undefined ? previous?.tier : contextTier;
+    if (previous && previous.model === newModel && previous.provider === provider && previous.tier === tier) return;
+    this.modelContext = { model: newModel, provider, tier };
+    const generation = ++this.modelGeneration;
+    this.compactionThreshold = undefined;
+    this.usage = null;
+    this.modelRefreshPending = true;
+    this.refreshModelContext();
+    return this.enqueue(async () => {
+      if (!this.ready || this.stopped || generation !== this.modelGeneration) return;
+      const config = await this.readConfig();
+      await this.report('session.model_change', 'pressure-threshold-invalidated', config);
+      await this.publishStatus(config);
     });
   }
 
@@ -680,17 +721,90 @@ export class CaptureBridge {
     await this.handle({ type: 'bridge.recovery_check', data: {} });
   }
 
-  async refreshUsage() {
+  readContextInfo() {
+    if (this.stopped) return null;
+    const generation = this.modelGeneration;
+    if (this.activeContextRead) {
+      const active = this.activeContextRead;
+      return active.generation === generation && !active.timedOut ? active : null;
+    }
+    this.modelRefreshPending = false;
+    const read = { generation, timedOut: false };
+    this.activeContextRead = this.latestContextRead = read;
+    read.result = this.diagnose('metadata.context-info', async () => {
+      const request = Promise.resolve().then(() =>
+        this.session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0 })).finally(() => {
+        // The local deadline does not cancel the underlying SDK request.
+        this.activeContextRead = null;
+        this.refreshModelContext();
+      });
+      try {
+        const { contextInfo: info } = await bounded(request);
+        if (info != null && (!count(info.totalTokens) || !positiveCount(info.limit))) throw new Error('usage-invalid');
+        return info;
+      } catch (error) {
+        if (error?.message === 'rpc-timeout') read.timedOut = true;
+        throw error;
+      }
+    });
+    return read;
+  }
+
+  currentContextRead(read) {
+    return !this.stopped && read === this.latestContextRead && read.generation === this.modelGeneration;
+  }
+
+  async recordCompactionThreshold(info, config) {
+    if (positiveCount(info?.compactionThreshold) && info.compactionThreshold <= info.limit) {
+      this.compactionThreshold = info.compactionThreshold;
+    } else {
+      await this.report('bridge.pressure_check', positiveCount(this.compactionThreshold)
+        ? 'pressure-threshold-retained' : 'pressure-threshold-unavailable', config);
+    }
+  }
+
+  refreshModelContext() {
+    if (!this.ready || this.stopped || !this.modelRefreshPending || this.activeContextRead) return;
+    const read = this.readContextInfo();
+    void read.result.then(info => {
+      if (!this.currentContextRead(read)) return;
+      return this.enqueue(async () => {
+        const config = await this.readConfig();
+        if (read.usedByRefresh || !this.currentContextRead(read)) return;
+        await this.recordCompactionThreshold(info, config);
+        if (!this.currentContextRead(read)) return;
+        if (this.usage) this.usage.compactionThreshold = this.compactionThreshold;
+        if (positiveCount(info?.compactionThreshold) && info.compactionThreshold <= info.limit) {
+          await this.report('session.model_change', 'pressure-threshold-refreshed', config);
+        }
+        await this.publishStatus(config);
+      });
+    }, error => this.report('session.model_change', 'pressure-threshold-refresh-error', defaults, bridgeDiagnostic(error)))
+      .catch(error => console.error(JSON.stringify({
+        event: 'session.model_change', gateDecision: 'diagnostic-error', ...bridgeDiagnostic(error),
+      })));
+  }
+
+  async refreshUsage(config) {
     this.usage = null;
-    const result = await this.diagnose('metadata.context-info',
-      () => bounded(this.session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0 })));
-    const info = result.contextInfo;
-    if (info === null || info === undefined) return;
-    if (!count(info.totalTokens) || !count(info.limit) || info.limit === 0) throw new Error('usage-invalid');
+    const read = this.readContextInfo();
+    if (!read) {
+      await this.report('bridge.pressure_check', 'context-read-pending', config);
+      return;
+    }
+    read.usedByRefresh = true;
+    let info;
+    try { info = await read.result; }
+    catch (error) {
+      if (this.currentContextRead(read)) throw error;
+      return;
+    }
+    if (!this.currentContextRead(read)) return;
+    await this.recordCompactionThreshold(info, config);
+    if (!info || !this.currentContextRead(read)) return;
     this.usage = {
       currentTokens: info.totalTokens, tokenLimit: info.limit,
-      ...(count(info.compactionThreshold) && info.compactionThreshold > 0
-        ? { compactionThreshold: info.compactionThreshold } : {}),
+      compactionThreshold: this.compactionThreshold,
       ...(this.lastMessagesLength === undefined ? {} : { messagesLength: this.lastMessagesLength }),
     };
   }
@@ -706,15 +820,17 @@ export class CaptureBridge {
     const snapshot = structuredClone(this.lastState);
     if (snapshot.compacting) return;
     applyUsage(snapshot, this.usage, config);
-    if (!pressureEscalation(snapshot, config)
+    if (!pressureEscalation(snapshot, config, this.compactionThreshold)
       || [snapshot.captureInFlight, snapshot.uncertainRequest, this.lastRequest]
         .some(flight => ownMessage(flight, this.lastReceipt))) return;
     let offer;
     let previous;
+    const generation = this.modelGeneration;
     await this.transaction(state => {
-      if (state.compacting || this.compactionStarting || this.pressurePaused || this.stopped) return;
+      if (state.compacting || this.compactionStarting || this.pressurePaused || this.stopped
+        || generation !== this.modelGeneration) return;
       applyUsage(state, this.usage, config);
-      const kind = pressureEscalation(state, config);
+      const kind = pressureEscalation(state, config, this.compactionThreshold);
       previous = state.captureInFlight ?? state.uncertainRequest ?? this.lastRequest;
       if (!kind || [state.captureInFlight, state.uncertainRequest, this.lastRequest]
         .some(flight => ownMessage(flight, this.lastReceipt))) return;
@@ -726,7 +842,7 @@ export class CaptureBridge {
       state.captureInFlight = offer;
       this.lastRequest = offer;
     });
-    if (offer) await this.sendOffer(offer, { type: 'bridge.pressure_check', data: {} }, config, previous);
+    if (offer) await this.sendOffer(offer, { type: 'bridge.pressure_check', data: {} }, config, generation, previous);
   }
 
   async finish(state, decision) {
@@ -773,7 +889,7 @@ export class CaptureBridge {
     if (offer.kind === 'pressure-extra') state.pressureExtraOpportunityEpoch = offer.epoch;
   }
 
-  async handle(event) {
+  async handle(event, generation = this.modelGeneration) {
     if (!this.ready) {
       if (event.type !== 'session.idle') return;
       await this.initialize();
@@ -792,16 +908,15 @@ export class CaptureBridge {
       return;
     }
     if (event.type === 'session.usage_info') {
+      if (generation !== this.modelGeneration) return;
       if (!count(event.data.currentTokens) || !count(event.data.tokenLimit) || event.data.tokenLimit === 0) {
         this.usage = null;
         await this.warn('usage');
       } else {
         if (count(event.data.messagesLength)) this.lastMessagesLength = event.data.messagesLength;
-        const compactionThreshold = this.usage?.tokenLimit === event.data.tokenLimit
-          ? this.usage.compactionThreshold : undefined;
         this.usage = {
           currentTokens: event.data.currentTokens, tokenLimit: event.data.tokenLimit,
-          ...(compactionThreshold === undefined ? {} : { compactionThreshold }),
+          compactionThreshold: this.compactionThreshold,
           ...(this.lastMessagesLength === undefined ? {} : { messagesLength: this.lastMessagesLength }),
         };
         await this.report(event.type, 'usage-observed', config);
@@ -820,7 +935,7 @@ export class CaptureBridge {
     }
     if (!['session.idle', 'bridge.recovery_check', 'user.message', 'session.compaction_start',
       'session.compaction_complete', 'session.context_cleared'].includes(event.type)) return;
-    if (event.type === 'session.idle' || event.type === 'bridge.recovery_check') await this.refreshUsage();
+    if (event.type === 'session.idle' || event.type === 'bridge.recovery_check') await this.refreshUsage(config);
     let offer;
     let transition;
     await this.transaction(async (state, recovered) => {
@@ -916,7 +1031,7 @@ export class CaptureBridge {
           else await this.finish(state, 'in-flight-reconciled');
         }
         if (state.captureInFlight || (state.pendingRecoveryEpoch === null
-          && eligibility(state, config, this.clock()) !== 'pressure-extra')) return;
+          && eligibility(state, config, this.clock(), this.compactionThreshold) !== 'pressure-extra')) return;
       }
       if (recovered) {
         await this.report(event.type, 'state-recovered', config);
@@ -933,7 +1048,8 @@ export class CaptureBridge {
       }
       const decision = config.enabled && state.pendingRecoveryEpoch !== null && !state.compacting
         && (state.retryAfter === null || this.clock() >= state.retryAfter)
-        ? 'recovery' : pressureEscalation(state, config) ?? eligibility(state, config, this.clock());
+        ? 'recovery' : pressureEscalation(state, config, this.compactionThreshold)
+          ?? eligibility(state, config, this.clock(), this.compactionThreshold);
       if (event.type === 'bridge.recovery_check' && decision !== 'recovery') return;
       if (!['periodic', 'pressure', 'pressure-extra', 'pressure-steering', 'emergency', 'recovery'].includes(decision)
         || this.compactionStarting) {
@@ -954,6 +1070,10 @@ export class CaptureBridge {
         await this.report(event.type, 'busy', config);
         return;
       }
+      if (pressureOffer(decision) && generation !== this.modelGeneration) {
+        await this.report(event.type, 'pressure-context-changed', config);
+        return;
+      }
       offer = {
         id: randomUUID(), kind: decision, epoch: state.compactionEpoch, messageId: null, started: false, errored: false,
         ...(decision === 'recovery' ? { startTokens: state.lastContextTokens } : {}),
@@ -971,15 +1091,24 @@ export class CaptureBridge {
       });
     }
     if (!offer) return;
-    await this.sendOffer(offer, event, config);
+    await this.sendOffer(offer, event, config, generation);
   }
 
-  async sendOffer(offer, event, config, previous = null) {
+  async sendOffer(offer, event, config, generation, previous = null) {
+    const modelChanged = () => pressureOffer(offer.kind) && generation !== this.modelGeneration;
+    let removedPrevious = false;
+    let interrupted = false;
     const restore = async decision => {
+      const restored = removedPrevious && decision === 'pressure-context-changed' ? null : previous;
       await this.transaction(state => {
-        if (state.captureInFlight?.id === offer.id) state.captureInFlight = previous;
+        if (state.captureInFlight?.id !== offer.id) return;
+        state.captureInFlight = restored;
+        if (decision === 'pressure-context-changed' && !interrupted) {
+          if (offer.kind === 'pressure-steering') state.pressureSteeringAttemptEpoch = null;
+          if (offer.kind === 'emergency') state.pressureEmergencyAttemptEpoch = null;
+        }
       });
-      this.lastRequest = previous;
+      this.lastRequest = restored;
       await this.report(event.type, decision, config);
     };
     const received = () => ownMessage(previous, this.lastReceipt)
@@ -987,6 +1116,7 @@ export class CaptureBridge {
     let accepted = false;
     let sending = false;
     try {
+      if (modelChanged()) return restore('pressure-context-changed');
       if (offer.kind === 'recovery' && (this.stopped || this.pressurePaused)) {
         return restore('recovery-stopped');
       }
@@ -1007,8 +1137,10 @@ export class CaptureBridge {
           return;
         }
         if (item) {
+          if (modelChanged()) return restore('pressure-context-changed');
           const result = await this.diagnose('queue.remove', () => bounded(this.session.rpc.queue.removeAt({ id: item.id })));
           if (!result.removed) return restore('pressure-pending-request-changed');
+          removedPrevious = true;
         }
         if (received()) return restore('pressure-delivered-before-escalation');
       }
@@ -1028,13 +1160,16 @@ export class CaptureBridge {
       if (offer.kind === 'emergency' && event.type !== 'session.idle') {
         if (received()) return restore('pressure-delivered-before-escalation');
         await this.report(event.type, 'emergency-abort-requested', config, { compactionEpoch: offer.epoch });
+        if (modelChanged()) return restore('pressure-context-changed');
         if (received() || this.compactionStarting || this.stopped || this.pressurePaused) {
           return restore('pressure-escalation-suppressed');
         }
         await this.diagnose('session.abort', () => bounded(this.session.abort()));
+        interrupted = true;
         await this.report(event.type, 'emergency-abort-returned', config, { compactionEpoch: offer.epoch });
         if (this.compactionStarting || this.stopped || this.pressurePaused) return restore('pressure-stopped');
       }
+      if (modelChanged()) return restore('pressure-context-changed');
       sending = true;
       const messageId = await this.diagnose('session.send', () => bounded(this.session.send({
         prompt: offer.kind === 'recovery' ? recoveryPrompt(this.session.sessionId)

@@ -5,7 +5,8 @@ const importCodes = new Set(['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND', 'ERR_PA
   'ERR_UNKNOWN_FILE_EXTENSION', 'ERR_DLOPEN_FAILED', 'EACCES', 'EPERM', 'ENOENT']);
 const increment = value => Math.min(value + 1, Number.MAX_SAFE_INTEGER);
 const contextKeys = ['event', 'gateDecision', 'operation', 'operationId', 'sessionId', 'requestId',
-  'phase', 'compactionEpoch', 'trackingMode', 'recoveryPending', 'decision', 'attempts', 'contextRatio'];
+  'phase', 'compactionEpoch', 'trackingMode', 'recoveryPending', 'decision', 'attempts', 'contextRatio',
+  'compactionThreshold', 'compactionRatio'];
 
 function loadUtilities() {
   return Promise.all([

@@ -80,7 +80,7 @@ You can also edit the installed `config.json`; it is read on events without rein
 | `enabled` | `true` |
 | `periodicMinimumNewTokens` | `50000` |
 | `minimumMinutesBetweenOpportunities` | `60` |
-| `contextPressureThreshold` | `0.65` |
+| `contextPressureThreshold` | `0.65` (legacy scale; divide by `0.8` to get the fraction of the compaction threshold) |
 | `pressureMinimumMinutesBetweenOpportunities` | `5` |
 | `recoverAfterCompaction` | `true` |
 | `debugLogging` | `true` |
@@ -92,12 +92,20 @@ offer and a once-per-compaction-epoch guard. Capture is queued only at a
 non-aborted root `session.idle`, with no other active or queued work.
 
 Usage comes from `session.usage_info` and the on-demand native context-info RPC.
-Missing or failed native readings skip capture; there is no byte fallback.
+Pressure decisions and forecasts use the RPC's `compactionThreshold`, not the live
+event's token limit or the displayed window. The default `0.65` setting means
+81.25% of that token boundary; configuration files need no migration.
+Checkpoints on the periodic path still use token growth and time, not this
+boundary. Bridge retains the last valid threshold on a failed read for the same
+model context. A relevant root `session.model_change` invalidates it and starts
+one background refresh without polling or retries. Existing reads share an
+outstanding request for that context. Without a current threshold, Bridge skips
+pressure actions; it does not guess. There is no byte fallback.
 Compaction resets token baselines, not the last-offer time. Compaction beginning
 before a safe checkpoint is logged as missed; no recovery capture is scheduled
 afterward. Instead, successful compaction can request reading an existing capture
 as described below. An already queued, unstarted bridge message is cancelled if it can
-still be identified. A running agent turn is never aborted by this extension.
+still be identified. Only the pressure emergency path can abort a running turn.
 An idle checkpoint is best-effort, not a guarantee against context loss.
 
 `source: system`, `mode: enqueue` starts a normal agent turn; normal
@@ -129,20 +137,21 @@ substitute for testing a long-running interactive session.
 
 The existing state gains optional per-cycle completion, delivery and attempt
 markers. The normal-pressure completion marker is set only for a correlated,
-started, normally finished 65% request in that same cycle; abort, root runtime
+started, normally finished pressure request in that same cycle; abort, root runtime
 error or unconfirmed reconciliation must not select the successful branch.
-The 70% marker uses the request's native receipt rather than turn completion.
+The steering marker uses the request's native receipt rather than turn completion.
 The extension observes correlated receipts before queuing their handlers so a
 delivery during earlier awaits can suppress interruption immediately.
 
-At 70% a missing normal checkpoint permits immediate steering. At 75% a still
+At 87.5% of the reported compaction threshold a missing normal checkpoint permits
+immediate steering. At 93.75% of that threshold a still
 undelivered steering request, or an initial jump to that level, permits one
 emergency attempt. A running checkpoint is protected. If the normal request
-finished instead, one idle-only 75% request retains the ordinary pressure gap.
+finished instead, one idle-only request at 93.75% retains the ordinary pressure gap.
 Per-cycle markers survive reload; compaction/clear resets are distinct from
 token recount. Missing legacy fields start prospectively without history scans.
 
-Only `session.abort()` is a new runtime API. Its bounded request is separate from
+The emergency path invokes `session.abort()`. Its bounded request is separate from
 the agent's work: there is no agent-task timeout or safe-resume controller.
 One pre-abort queue snapshot guards unrelated pending work. A skipped emergency
 is recorded and shown as a warning with a manual capture suggestion, without

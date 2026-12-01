@@ -11,15 +11,17 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 await mkdir(join(root, '.test-artifacts'), { recursive: true });
 const run = await mkdtemp(join(root, '.test-artifacts', 'logging-'));
 
-function fixture(logger, snapshot = async () => ({ workingDirectory: 'private-cwd' })) {
+function fixture(logger, contextInfo = async () => ({
+  contextInfo: { totalTokens: 1000, limit: 200000, compactionThreshold: 160000 },
+})) {
   const warnings = [];
   const state = freshState('logging-fixture');
   const session = {
     sessionId: state.sessionId,
     log: async (message, options) => warnings.push({ message, options }),
     rpc: { metadata: {
-      snapshot,
-      contextInfo: async () => ({ contextInfo: { totalTokens: 1000, limit: 200000 } }),
+      snapshot: async () => ({ workingDirectory: 'private-cwd' }),
+      contextInfo,
     } },
   };
   const bridge = new CaptureBridge({
@@ -43,14 +45,14 @@ test('bootstrap handoff preserves initial readiness and failure evidence once wi
       if (mode === 'ready') {
         const value = {};
         assert.equal(await f.bridge.diagnose('metadata.activity', async () => value), value);
-        await assert.rejects(f.bridge.diagnose('metadata.snapshot', () => { throw failure; }), error => error === failure);
+        await assert.rejects(f.bridge.diagnose('metadata.context-info', () => { throw failure; }), error => error === failure);
         await f.bridge.warn('event', failure);
       }
       loaded.resolve(await loadUtilities());
       await settleLogger(logger);
       const rows = (await readFile(join(directory, 'logging-fixture.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
       if (mode === 'ready') assert.equal(rows.filter(record => record.gateDecision === 'attached').length, 1);
-      assert.equal(rows.filter(record => record.operation === 'metadata.snapshot' && record.code === -32603).length, 1);
+      assert.equal(rows.filter(record => record.operation === 'metadata.context-info' && record.code === -32603).length, 1);
     });
   }
 });
@@ -98,7 +100,7 @@ test('bootstrap rejection retains original numeric failure separately from impor
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(logger.getHealth().bootstrap.importDiscarded > 0);
   const report = fallbacks.find(value => value.original?.code === -32603);
-  assert.equal(report.original.operation, 'metadata.snapshot');
+  assert.equal(report.original.operation, 'metadata.context-info');
   assert.equal(report.diagnosticFailure.code, 'ERR_MODULE_NOT_FOUND');
   assert.ok(!JSON.stringify(fallbacks).includes('private'));
 });
@@ -186,7 +188,7 @@ test('held file delivery cannot delay operation results, warning emission or clo
   const f = fixture(logger, async () => { throw error; });
   await f.bridge.start();
   assert.deepEqual(f.warnings, [{
-    message: '[basic-memory-bridge] event failed (metadata.snapshot: -32601, Error); normal session use continues.',
+    message: '[basic-memory-bridge] event failed (metadata.context-info: -32601, Error); normal session use continues.',
     options: { level: 'warning' },
   }]);
   await entered.promise;

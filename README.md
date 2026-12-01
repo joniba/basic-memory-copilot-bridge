@@ -127,7 +127,7 @@ extensions as an activation shortcut.
 | Trigger | Eligibility |
 | --- | --- |
 | Periodic | 50,000 new native context tokens AND 60 minutes since the previous offer |
-| Pressure | At least 65% utilization, ORed with periodic eligibility; a separate 5-minute gap since any offer and one pressure offer per compaction epoch |
+| Pressure | At least 81.25% of the reported compaction threshold by default; a separate 5-minute gap since any offer and one pressure offer per compaction epoch |
 
 There is no cooldown before the first opportunity. Checkpoints are queued
 only at a safe, non-aborted root idle. Checkpoint-generated turns cannot
@@ -138,21 +138,30 @@ Capture before every compaction is not guaranteed.
 
 ### Pressure escalation
 
-This branch adds an event-driven 70%/75% policy without a new token-growth gate:
+Pressure checkpoints use the token count at which Copilot reports it can start
+compacting, not the percentage of the full context window shown in the status
+line. The original 65/70/75% targets assumed compaction at 80% of the window:
+dividing by `0.8` preserves their relative timing before compaction.
 
 | Condition | Request |
 | --- | --- |
-| Normal 65% checkpoint turn finished normally, even if capture was skipped | One additional 75% checkpoint at safe idle, retaining the existing five-minute pressure gap |
-| Normal checkpoint has not finished and no checkpoint is already running | At 70%, send one immediate steering request rather than wait for session idle |
-| The 70% request reached the agent | No additional pressure request or aggressive interruption at 75% |
-| The 70% request is still undelivered at 75%, or the first observation is already >=75% | One emergency interruption and checkpoint prompt, unless a checkpoint is already running or unrelated work is queued |
+| Normal pressure checkpoint turn finished normally, even if capture was skipped | One additional checkpoint at 93.75% of the compaction threshold at safe idle, retaining the five-minute pressure gap |
+| Normal checkpoint has not finished and no checkpoint is already running | At 87.5% of the threshold, send one immediate steering request rather than wait for session idle |
+| The steering request reached the agent | No additional pressure request or aggressive interruption at 93.75% |
+| Steering is still undelivered at 93.75%, or the first observation is already at or above that target | One emergency interruption and checkpoint prompt, unless a checkpoint is already running or unrelated work is queued |
 
-The 70% decision uses the native delivery event, not queue acceptance or proof of
-a saved note. The 65% decision uses normal native checkpoint-turn finish.
-Capture-then-continue can keep that run in flight until its later native finish;
-neither delivery nor the continuation sentence falsely completes the 65% step.
+Steering delivery uses the native receipt, not queue acceptance or proof of a
+saved note. The normal pressure checkpoint must finish normally to qualify for
+the additional idle opportunity. Capture-then-continue can keep that run in
+flight until its later native finish.
 Compaction and context clearing reset per-cycle stage bookkeeping; a token
-decrease alone does not. Existing capture thresholds, history and recovery remain.
+decrease alone does not. Periodic cadence, history and recovery remain unchanged.
+
+Bridge reads the threshold from the existing context-info request and keeps it
+across live token updates and failed reads for the same model context.
+A model, provider or tier change requests one background refresh. Until a
+current threshold is available, pressure actions and targets are skipped.
+There is no polling or automatic RPC retry.
 
 The bridge does not inspect note contents, assess capture quality, reason about
 the task or manage its resumption. It adds no polling, completion acknowledgement
